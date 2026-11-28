@@ -87,9 +87,30 @@ run_cmd() {
   fi
 }
 
-# 获取当前运行内核版本及基础版本号（去掉常见 flavor 后缀，保护 Ubuntu/Debian 公共 headers）
+# 获取当前运行内核版本、主次系列号（如 7.0）及基础版本号（去掉常见 flavor 后缀，保护 Ubuntu/Debian 公共 headers）
 CURRENT_KERNEL="$(uname -r)"
+CURRENT_SERIES="$(echo "$CURRENT_KERNEL" | grep -oE '^[0-9]+\.[0-9]+' || true)"
 CURRENT_BASE_VER="$(echo "$CURRENT_KERNEL" | sed -E 's/-(generic|lowlatency|virtual|kvm|azure|aws|gcp|oracle|oem|hwe|cloud-amd64|rt-amd64|amd64|arm64|pve)$//')"
+
+# 安全的 apt purge：执行前用 --simulate 检测是否会意外触发新装包（如旧系列元包拉回替代内核）
+safe_apt_purge() {
+  local pkgs=("$@")
+  local sim_out=""
+  local unexpected_inst=""
+
+  sim_out="$(apt-get -s purge --no-install-recommends "${pkgs[@]}" 2>&1 || true)"
+  unexpected_inst="$(echo "$sim_out" | awk '/^Inst / { print $2 }')"
+
+  if [[ -n "$unexpected_inst" ]]; then
+    echo "警告：检测到卸载以下包会导致 APT 反向新装其他包，已自动拦截！" >&2
+    echo "  待卸载: ${pkgs[*]}" >&2
+    echo "  将被新装: $(echo "$unexpected_inst" | tr '\n' ' ')" >&2
+    echo "  提示：通常是旧系列元包（如 proxmox-kernel-X.Y）存在 OR 依赖，请先一并移除对应元包。" >&2
+    return 1
+  fi
+
+  run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y --no-install-recommends "${pkgs[@]}"
+}
 
 echo "========================================"
 echo "当前正在使用的内核版本: ${CURRENT_KERNEL}"
@@ -173,18 +194,27 @@ mapfile -t OLD_KERNEL_PKGS < <(
 
 REMOVED_ANY=0
 KEPT_KERNEL_VERS=("$CURRENT_KERNEL")
+KEPT_SERIES=()
+[[ -n "$CURRENT_SERIES" ]] && KEPT_SERIES+=("$CURRENT_SERIES")
 [[ -n "$CURRENT_BASE_VER" && "$CURRENT_BASE_VER" != "$CURRENT_KERNEL" ]] && KEPT_KERNEL_VERS+=("$CURRENT_BASE_VER")
 
 echo ">>> [1/5] 检查旧内核镜像"
 if [[ "${#OLD_KERNEL_PKGS[@]}" -eq 0 ]]; then
   echo "未发现可清理的旧内核镜像。"
 else
-  echo "发现以下旧内核镜像（已排除当前内核 ${CURRENT_KERNEL} 及元包）："
+  echo "发现以下旧内核镜像（已排除当前内核 ${CURRENT_KERNEL} 及当前系列元包）："
   printf '  - %s\n' "${OLD_KERNEL_PKGS[@]}"
   echo ""
 
   for kpkg in "${OLD_KERNEL_PKGS[@]}"; do
+    # 刷新已安装包列表，避免跳过已被同组清理的包
+    ALL_INSTALLED_PKGS="$(get_installed_pkgs)"
+    if ! echo "$ALL_INSTALLED_PKGS" | grep -Fxq "$kpkg"; then
+      continue
+    fi
+
     kver="$(extract_kver_from_pkg "$kpkg")"
+    kseries="$(echo "$kver" | grep -oE '^[0-9]+\.[0-9]+' || true)"
 
     # 收集同版本的关联包（modules / modules-extra / headers）
     related_pkgs=("$kpkg")
@@ -201,17 +231,36 @@ else
       )
     fi
 
+    # 若属于旧大版本系列（如当前在 7.0，清理 6.14），一并纳入旧系列元包（如 proxmox-kernel-6.14 / proxmox-headers-6.14）
+    # 防止 APT 为满足旧系列元包的 OR 依赖而反向新装 -signed 内核
+    if [[ -n "$kseries" && "$kseries" != "$CURRENT_SERIES" ]]; then
+      kseries_re="${kseries//./\\.}"
+      while read -r mpkg; do
+        [[ -z "$mpkg" ]] && continue
+        related_pkgs+=("$mpkg")
+      done < <(
+        echo "$ALL_INSTALLED_PKGS" \
+          | grep -E "^(proxmox|pve)-(kernel|headers)-${kseries_re}$" || true
+      )
+    fi
+
     echo "待清理内核包组（版本 ${kver:-未知}）："
     printf '  * %s\n' "${related_pkgs[@]}"
 
     if confirm_action "是否删除以上内核包及对应 DKMS 模块？(y/N):" "n"; then
       cleanup_dkms_for_kernel "$kver"
-      run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${related_pkgs[@]}"
-      REMOVED_ANY=1
-      echo "已删除 ${kpkg}。"
+      if safe_apt_purge "${related_pkgs[@]}"; then
+        REMOVED_ANY=1
+        echo "已删除 ${kpkg}。"
+      else
+        echo "已跳过 ${kpkg}（安全拦截）。"
+        [[ -n "$kver" ]] && KEPT_KERNEL_VERS+=("$kver")
+        [[ -n "$kseries" ]] && KEPT_SERIES+=("$kseries")
+      fi
     else
       echo "跳过 ${kpkg}。"
       [[ -n "$kver" ]] && KEPT_KERNEL_VERS+=("$kver")
+      [[ -n "$kseries" ]] && KEPT_SERIES+=("$kseries")
       base_v="$(echo "$kver" | sed -E 's/-(generic|lowlatency|virtual|kvm|azure|aws|gcp|oracle|oem|hwe|cloud-amd64|rt-amd64|amd64|arm64|pve)$//')"
       [[ -n "$base_v" && "$base_v" != "$kver" ]] && KEPT_KERNEL_VERS+=("$base_v")
     fi
@@ -219,8 +268,8 @@ else
   done
 fi
 
-# 2. 检查残留的旧内核 Headers（包括内核已删但 headers 仍残留的情况）
-echo ">>> [2/5] 检查旧内核 Headers"
+# 2. 检查残留的旧内核 Headers 及旧系列元包（包括内核已删但 headers/元包仍残留的情况）
+echo ">>> [2/5] 检查旧内核 Headers 及旧系列元包"
 ALL_INSTALLED_PKGS="$(get_installed_pkgs)"
 
 is_kept_header() {
@@ -228,6 +277,17 @@ is_kept_header() {
   local kv=""
   for kv in "${KEPT_KERNEL_VERS[@]}"; do
     if [[ "$hpkg" == *"$kv"* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_kept_series_meta() {
+  local mpkg="$1"
+  local s=""
+  for s in "${KEPT_SERIES[@]}"; do
+    if [[ "$mpkg" =~ -(kernel|headers)-${s}$ ]]; then
       return 0
     fi
   done
@@ -246,15 +306,27 @@ done < <(
     | sort -V || true
 )
 
+while read -r mpkg; do
+  [[ -z "$mpkg" ]] && continue
+  if ! is_kept_series_meta "$mpkg"; then
+    OLD_HEADER_PKGS+=("$mpkg")
+  fi
+done < <(
+  echo "$ALL_INSTALLED_PKGS" \
+    | grep -E '^(proxmox|pve)-(kernel|headers)-[0-9]+\.[0-9]+$' \
+    | sort -V || true
+)
+
 if [[ "${#OLD_HEADER_PKGS[@]}" -eq 0 ]]; then
-  echo "未发现残留的旧内核 Headers。"
+  echo "未发现残留的旧内核 Headers 或旧系列元包。"
 else
-  echo "发现以下旧内核 Headers："
+  echo "发现以下旧内核 Headers / 旧系列元包："
   printf '  - %s\n' "${OLD_HEADER_PKGS[@]}"
-  if confirm_action "是否删除以上旧内核 Headers？(y/N):" "n"; then
-    run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${OLD_HEADER_PKGS[@]}"
-    REMOVED_ANY=1
-    echo "已删除旧内核 Headers。"
+  if confirm_action "是否删除以上旧内核 Headers / 旧系列元包？(y/N):" "n"; then
+    if safe_apt_purge "${OLD_HEADER_PKGS[@]}"; then
+      REMOVED_ANY=1
+      echo "已删除旧内核 Headers / 旧系列元包。"
+    fi
   else
     echo "跳过旧内核 Headers 清理。"
   fi
