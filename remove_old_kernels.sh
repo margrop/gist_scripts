@@ -1,55 +1,350 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ==============================================================================
+# remove_old_kernels.sh
+# 兼容 Debian / Ubuntu / Proxmox VE 的旧内核、旧 Headers 及 DKMS 模块清理脚本
+#
+# 用法:
+#   bash remove_old_kernels.sh             # 交互式清理（默认）
+#   bash remove_old_kernels.sh -y          # 自动确认清理旧内核/Headers/DKMS（不删除 iwlwifi）
+#   bash remove_old_kernels.sh --dry-run   # 仅预览将要清理的项目，不执行实际删除
+# ==============================================================================
 
-# 显示当前正在使用的内核版本
-echo "当前使用的内核版本是："
-uname -r
-echo ""
+set -uo pipefail
 
-# 列出所有安装的内核版本，排除当前正在使用的内核版本
-installed_kernels=$(dpkg --list | grep linux-image | awk '{ print $2 }' | grep -v $(uname -r))
+AUTO_YES=0
+DRY_RUN=0
 
-echo "已安装的内核版本："
-echo "${installed_kernels}"
-echo ""
-
-# 检查并删除内核及其依赖包
-for kernel in ${installed_kernels}; do
-  # 使用apt rdepends列出每个内核的依赖，并只提取|Depends:后面的包名
-  echo "内核 ${kernel} 的依赖包："
-  depends=$(apt rdepends ${kernel} | grep '|Depends:' | sed 's/.*|Depends: //')
-  if [ -z "${depends}" ]; then
-    echo "无依赖关系。"
-  else
-    echo "${depends}"
-  fi
-
-  read -p "是否删除内核 ${kernel} 及其所有依赖包？(y/n): " confirm
-  if [[ ${confirm} == "y" ]]; then
-    echo "正在删除内核：${kernel} 及其依赖..."
-    sudo apt remove --purge -y ${kernel} $(echo ${depends})
-    sudo apt-get -y autoremove
-    echo "删除完成。"
-  else
-    echo "跳过 ${kernel}..."
-  fi
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes)
+      AUTO_YES=1
+      ;;
+    -n|--dry-run)
+      DRY_RUN=1
+      ;;
+    -h|--help)
+      cat <<'EOF'
+用法: remove_old_kernels.sh [选项]
+  -y, --yes       自动确认清理旧内核、旧 Headers、旧 DKMS 模块（不会自动删除 iwlwifi 固件）
+  -n, --dry-run   仅预览检测结果，不执行任何删除操作
+  -h, --help      显示此帮助信息
+EOF
+      exit 0
+      ;;
+    *)
+      echo "未知参数: $arg (使用 -h 查看帮助)" >&2
+      exit 1
+      ;;
+  esac
 done
 
-# 更新引导
-echo "更新引导..."
-sudo update-grub
+# 仅支持 Debian / Ubuntu / Proxmox VE (dpkg/apt)
+if ! command -v dpkg-query >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
+  echo "错误：此脚本仅支持基于 dpkg/apt 的系统（Debian / Ubuntu / Proxmox VE）。" >&2
+  exit 1
+fi
 
-echo "删除ubuntu自带的intel无线网卡驱动"
-ls /lib/firmware/ -alh | grep iwlwifi
-sudo rm /lib/firmware/iwlwifi-*.ucode
-sudo rm /lib/firmware/iwlwifi-*.ucode.zst
+# 自动适配 root 与 sudo 环境（Proxmox VE 默认无 sudo）
+SUDO=""
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    echo "错误：请使用 root 权限运行此脚本（当前非 root 且未安装 sudo）。" >&2
+    exit 1
+  fi
+fi
 
-echo "清除1天前的系统日志"
-sudo journalctl --vacuum-time=1d
+# 交互确认函数（支持 curl ... | bash 管道执行时从 /dev/tty 读取输入）
+confirm_action() {
+  local prompt="$1"
+  local default="${2:-n}"
+  local reply=""
 
-echo "清除APT缓存"
-sudo apt clean
+  if [[ "$AUTO_YES" -eq 1 && "$default" != "force-ask" ]]; then
+    return 0
+  fi
 
-echo "执行SSD Trim操作"
-fstrim --all -v
+  if [[ -r /dev/tty ]]; then
+    read -r -p "${prompt} " reply </dev/tty || reply=""
+  elif [[ -t 0 ]]; then
+    read -r -p "${prompt} " reply || reply=""
+  else
+    reply="$default"
+  fi
 
-echo "所有操作已完成。"
+  case "$reply" in
+    [yY]|[yY][eE][sS]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+run_cmd() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "  [DRY-RUN] $*"
+  else
+    "$@"
+  fi
+}
+
+# 获取当前运行内核版本及基础版本号（去掉常见 flavor 后缀，保护 Ubuntu/Debian 公共 headers）
+CURRENT_KERNEL="$(uname -r)"
+CURRENT_BASE_VER="$(echo "$CURRENT_KERNEL" | sed -E 's/-(generic|lowlatency|virtual|kvm|azure|aws|gcp|oracle|oem|hwe|cloud-amd64|rt-amd64|amd64|arm64|pve)$//')"
+
+echo "========================================"
+echo "当前正在使用的内核版本: ${CURRENT_KERNEL}"
+[[ "$DRY_RUN" -eq 1 ]] && echo "当前运行模式: DRY-RUN（仅预览，不执行删除）"
+echo "========================================"
+echo ""
+
+# 获取所有已安装（状态为 install ok installed）的包列表
+get_installed_pkgs() {
+  dpkg-query -W -f='${Status}\t${Package}\n' 2>/dev/null \
+    | awk -F'\t' '$1 == "install ok installed" { print $2 }'
+}
+
+# 从内核包名提取内核版本字符串（尽量还原为 uname -r 格式，用于匹配 DKMS 与关联包）
+extract_kver_from_pkg() {
+  local pkg="$1"
+  local ver=""
+  case "$pkg" in
+    proxmox-kernel-*-signed)
+      ver="${pkg#proxmox-kernel-}"
+      ver="${ver%-signed}"
+      ;;
+    proxmox-kernel-*)
+      ver="${pkg#proxmox-kernel-}"
+      ;;
+    pve-kernel-*)
+      ver="${pkg#pve-kernel-}"
+      ;;
+    linux-image-unsigned-*)
+      ver="${pkg#linux-image-unsigned-}"
+      ;;
+    linux-image-*)
+      ver="${pkg#linux-image-}"
+      ;;
+  esac
+  echo "$ver"
+}
+
+# 判断某版本对应的包是否属于当前运行内核（受保护）
+is_current_kernel_pkg() {
+  local pkg="$1"
+  if [[ "$pkg" == *"$CURRENT_KERNEL"* ]]; then
+    return 0
+  fi
+  if [[ "$pkg" == "linux-headers-${CURRENT_BASE_VER}" || "$pkg" == "linux-headers-${CURRENT_BASE_VER}-common" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# 清理指定内核版本的 DKMS 模块
+cleanup_dkms_for_kernel() {
+  local kver="$1"
+  if ! command -v dkms >/dev/null 2>&1 || [[ -z "$kver" ]]; then
+    return 0
+  fi
+
+  local dkms_entries=""
+  dkms_entries="$(dkms status 2>/dev/null | awk -F'[,:/ ]+' -v kv="$kver" '$3 == kv { print $1 " " $2 }' | sort -u || true)"
+  if [[ -z "$dkms_entries" ]]; then
+    return 0
+  fi
+
+  echo "  发现内核 ${kver} 关联的 DKMS 模块："
+  while read -r mod ver; do
+    [[ -z "$mod" || -z "$ver" ]] && continue
+    echo "    - ${mod}/${ver} (${kver})"
+    run_cmd $SUDO dkms remove -m "$mod" -v "$ver" -k "$kver" || true
+  done <<< "$dkms_entries"
+}
+
+ALL_INSTALLED_PKGS="$(get_installed_pkgs)"
+
+# 1. 识别已安装的旧内核镜像（仅匹配带 3 段数字版本号的具体包，排除 metapackage 与当前内核）
+mapfile -t OLD_KERNEL_PKGS < <(
+  echo "$ALL_INSTALLED_PKGS" \
+    | grep -E '^(linux-image-(unsigned-)?|proxmox-kernel-|pve-kernel-)[0-9]+\.[0-9]+\.[0-9]+' \
+    | grep -Fv "$CURRENT_KERNEL" \
+    | sort -V || true
+)
+
+REMOVED_ANY=0
+KEPT_KERNEL_VERS=("$CURRENT_KERNEL")
+[[ -n "$CURRENT_BASE_VER" && "$CURRENT_BASE_VER" != "$CURRENT_KERNEL" ]] && KEPT_KERNEL_VERS+=("$CURRENT_BASE_VER")
+
+echo ">>> [1/5] 检查旧内核镜像"
+if [[ "${#OLD_KERNEL_PKGS[@]}" -eq 0 ]]; then
+  echo "未发现可清理的旧内核镜像。"
+else
+  echo "发现以下旧内核镜像（已排除当前内核 ${CURRENT_KERNEL} 及元包）："
+  printf '  - %s\n' "${OLD_KERNEL_PKGS[@]}"
+  echo ""
+
+  for kpkg in "${OLD_KERNEL_PKGS[@]}"; do
+    kver="$(extract_kver_from_pkg "$kpkg")"
+
+    # 收集同版本的关联包（modules / modules-extra / headers）
+    related_pkgs=("$kpkg")
+    if [[ -n "$kver" ]]; then
+      kver_re="${kver//./\\.}"
+      while read -r rpkg; do
+        [[ -z "$rpkg" ]] && continue
+        if ! is_current_kernel_pkg "$rpkg"; then
+          related_pkgs+=("$rpkg")
+        fi
+      done < <(
+        echo "$ALL_INSTALLED_PKGS" \
+          | grep -E "^(linux-modules(-extra)?|linux-headers|proxmox-headers|pve-headers)-${kver_re}$" || true
+      )
+    fi
+
+    echo "待清理内核包组（版本 ${kver:-未知}）："
+    printf '  * %s\n' "${related_pkgs[@]}"
+
+    if confirm_action "是否删除以上内核包及对应 DKMS 模块？(y/N):" "n"; then
+      cleanup_dkms_for_kernel "$kver"
+      run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${related_pkgs[@]}"
+      REMOVED_ANY=1
+      echo "已删除 ${kpkg}。"
+    else
+      echo "跳过 ${kpkg}。"
+      [[ -n "$kver" ]] && KEPT_KERNEL_VERS+=("$kver")
+      base_v="$(echo "$kver" | sed -E 's/-(generic|lowlatency|virtual|kvm|azure|aws|gcp|oracle|oem|hwe|cloud-amd64|rt-amd64|amd64|arm64|pve)$//')"
+      [[ -n "$base_v" && "$base_v" != "$kver" ]] && KEPT_KERNEL_VERS+=("$base_v")
+    fi
+    echo ""
+  done
+fi
+
+# 2. 检查残留的旧内核 Headers（包括内核已删但 headers 仍残留的情况）
+echo ">>> [2/5] 检查旧内核 Headers"
+ALL_INSTALLED_PKGS="$(get_installed_pkgs)"
+
+is_kept_header() {
+  local hpkg="$1"
+  local kv=""
+  for kv in "${KEPT_KERNEL_VERS[@]}"; do
+    if [[ "$hpkg" == *"$kv"* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+OLD_HEADER_PKGS=()
+while read -r hpkg; do
+  [[ -z "$hpkg" ]] && continue
+  if ! is_kept_header "$hpkg"; then
+    OLD_HEADER_PKGS+=("$hpkg")
+  fi
+done < <(
+  echo "$ALL_INSTALLED_PKGS" \
+    | grep -E '^(linux-headers-|proxmox-headers-|pve-headers-)[0-9]+\.[0-9]+\.[0-9]+' \
+    | sort -V || true
+)
+
+if [[ "${#OLD_HEADER_PKGS[@]}" -eq 0 ]]; then
+  echo "未发现残留的旧内核 Headers。"
+else
+  echo "发现以下旧内核 Headers："
+  printf '  - %s\n' "${OLD_HEADER_PKGS[@]}"
+  if confirm_action "是否删除以上旧内核 Headers？(y/N):" "n"; then
+    run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y "${OLD_HEADER_PKGS[@]}"
+    REMOVED_ANY=1
+    echo "已删除旧内核 Headers。"
+  else
+    echo "跳过旧内核 Headers 清理。"
+  fi
+fi
+echo ""
+
+# 3. 检查孤立的 DKMS 模块与 /lib/modules 空残留目录
+echo ">>> [3/5] 检查孤立的 DKMS 模块与 /lib/modules 残留目录"
+if command -v dkms >/dev/null 2>&1; then
+  while read -r mod ver kver; do
+    [[ -z "$mod" || -z "$ver" || -z "$kver" ]] && continue
+    kept=0
+    for kv in "${KEPT_KERNEL_VERS[@]}"; do
+      [[ "$kver" == "$kv" ]] && kept=1 && break
+    done
+    if [[ "$kept" -eq 0 ]]; then
+      echo "发现孤立 DKMS 模块: ${mod}/${ver} (内核 ${kver})"
+      if confirm_action "是否移除此孤立 DKMS 模块？(y/N):" "n"; then
+        run_cmd $SUDO dkms remove -m "$mod" -v "$ver" -k "$kver" || true
+      fi
+    fi
+  done < <(dkms status 2>/dev/null | awk -F'[,:/ ]+' 'NF>=3 { print $1 " " $2 " " $3 }' | sort -u || true)
+fi
+
+if [[ -d /lib/modules ]]; then
+  for moddir in /lib/modules/*; do
+    [[ -d "$moddir" ]] || continue
+    dname="$(basename "$moddir")"
+    kept=0
+    for kv in "${KEPT_KERNEL_VERS[@]}"; do
+      [[ "$dname" == "$kv" ]] && kept=1 && break
+    done
+    if [[ "$kept" -eq 0 ]]; then
+      # 仅安全清理空目录
+      if [[ -z "$(ls -A "$moddir" 2>/dev/null)" ]]; then
+        echo "清理空残留模块目录: ${moddir}"
+        run_cmd $SUDO rmdir "$moddir" || true
+      fi
+    fi
+  done
+fi
+echo ""
+
+# 4. 自动移除无用依赖并更新引导
+echo ">>> [4/5] 清理无用依赖并更新引导"
+if [[ "$REMOVED_ANY" -eq 1 ]]; then
+  run_cmd $SUDO env DEBIAN_FRONTEND=noninteractive apt-get autoremove -y
+fi
+
+if command -v proxmox-boot-tool >/dev/null 2>&1 && [[ -f /etc/kernel/proxmox-boot-uuids ]]; then
+  echo "刷新 Proxmox 引导 (proxmox-boot-tool refresh)..."
+  run_cmd $SUDO proxmox-boot-tool refresh
+fi
+
+if command -v update-grub >/dev/null 2>&1; then
+  echo "更新 GRUB 引导..."
+  run_cmd $SUDO update-grub
+fi
+echo ""
+
+# 5. 系统清理（可选 iwlwifi 固件、日志、APT 缓存、SSD Trim）
+echo ">>> [5/5] 系统常规清理"
+
+shopt -s nullglob
+IWLWIFI_FILES=(/lib/firmware/iwlwifi-*.ucode /lib/firmware/iwlwifi-*.ucode.zst)
+shopt -u nullglob
+if [[ "${#IWLWIFI_FILES[@]}" -gt 0 ]]; then
+  echo "检测到 ${#IWLWIFI_FILES[@]} 个 Intel 无线网卡固件文件 (/lib/firmware/iwlwifi-*.ucode*)。"
+  if confirm_action "是否删除这些 Intel 无线网卡固件？（使用 Wi-Fi 的设备请选 n）(y/N):" "force-ask"; then
+    run_cmd $SUDO rm -f "${IWLWIFI_FILES[@]}"
+    echo "已删除 iwlwifi 固件。"
+  else
+    echo "保留 iwlwifi 固件。"
+  fi
+fi
+
+if command -v journalctl >/dev/null 2>&1; then
+  echo "清除 1 天前的系统日志..."
+  run_cmd $SUDO journalctl --vacuum-time=1d
+fi
+
+echo "清除 APT 缓存..."
+run_cmd $SUDO apt-get clean
+
+if command -v fstrim >/dev/null 2>&1; then
+  echo "执行 SSD Trim 操作..."
+  run_cmd $SUDO fstrim --all -v || true
+fi
+
+echo ""
+echo "========================================"
+echo "所有操作已完成。当前保留内核: ${CURRENT_KERNEL}"
+echo "========================================"
